@@ -45,6 +45,7 @@ import pytest
 
 _FULL = "qwen3.8-flash-next"
 _MINI = "qwen3.8-flash-next-mini"
+_QWEN4 = "qwen4-35b-a3b"
 _EMBED_KEY = "params-decoder-token_embedder-embedding"
 
 
@@ -172,7 +173,7 @@ class Qwen3_8FlashNextCheckpointConversionTest(parameterized.TestCase):
     _HOOK_SHAPE_CACHE.clear()
     super().tearDownClass()
 
-  @parameterized.product(model_name=(_FULL, _MINI), scan_layers=(False, True))
+  @parameterized.product(model_name=(_FULL, _MINI, _QWEN4), scan_layers=(False, True))
   def test_mapping_matches_model_params(self, model_name, scan_layers):
     """Mapping keys equal the model's params, and every HF target converts to the model's shape."""
     config = _get_config(model_name, scan_layers)
@@ -221,18 +222,107 @@ class Qwen3_8FlashNextCheckpointConversionTest(parameterized.TestCase):
     for hf_key in hf_keys:
       np.testing.assert_array_equal(exported[hf_key], hf_tensors[hf_key], err_msg=hf_key)
 
-  @parameterized.named_parameters(("unscanned", False), ("scanned", True))
-  def test_accepts_pretrained_config(self, scan_layers):
+  @parameterized.product(model_name=(_FULL, _QWEN4), scan_layers=(False, True))
+  def test_accepts_pretrained_config(self, model_name, scan_layers):
     """`HF_MODEL_CONFIGS[...]` passed without `.to_dict()` gives the same tables as the dict."""
-    config = _get_config(_FULL, scan_layers)
-    hf_config_obj = hf_model_configs.HF_MODEL_CONFIGS[_FULL]
-    mapping, hooks, hf_shapes = _conversion_tables(_FULL, hf_config_obj, config)
-    dict_mapping, dict_hooks, dict_hf_shapes = _conversion_tables(_FULL, hf_config_obj.to_dict(), config)
+    config = _get_config(model_name, scan_layers)
+    hf_config_obj = hf_model_configs.HF_MODEL_CONFIGS[model_name]
+    mapping, hooks, hf_shapes = _conversion_tables(model_name, hf_config_obj, config)
+    dict_mapping, dict_hooks, dict_hf_shapes = _conversion_tables(model_name, hf_config_obj.to_dict(), config)
 
     self.assertEqual(mapping, dict_mapping)
     self.assertEqual(set(hooks), set(dict_hooks))
     self.assertEqual(hf_shapes, dict_hf_shapes)
     self.assertEqual(mapping[_EMBED_KEY], "model.language_model.embed_tokens.weight")
+
+  @parameterized.named_parameters(("unscanned", False), ("scanned", True))
+  def test_qwen4_no_mtp_hf_weights_round_trip(self, scan_layers):
+    """Mini `qwen4-35b-a3b` (`mtp_num_layers=0`) HF -> MaxText -> HF round trip is lossless."""
+    config = pyconfig.initialize(
+        [None, f"{maxtext_globals.MAXTEXT_CONFIGS_DIR}/base.yml"],
+        model_name=_QWEN4,
+        override_model_config=True,
+        scan_layers=scan_layers,
+        base_emb_dim=256,
+        base_num_decoder_layers=4,
+        base_num_query_heads=4,
+        base_num_kv_heads=2,
+        head_dim=64,
+        mrope_section=[3, 3, 2],
+        vocab_size=1024,
+        hc_lowrank=32,
+        base_mlp_dim=64,
+        base_moe_mlp_dim=64,
+        num_experts=8,
+        num_experts_per_tok=2,
+        gdn_num_key_heads=2,
+        gdn_num_value_heads=4,
+        gdn_key_head_dim=64,
+        gdn_value_head_dim=64,
+        index_n_heads=2,
+        index_head_dim=32,
+        index_select_budget=16,
+        ple_embed_dim=256,
+        ngram_vocab_size_base=1000,
+        heads_per_ngram=2,
+        make_ngram_vocab_size_divisible_by=4,
+        split_ngram_parts=4,
+        ple_eos_token_id=3,
+        dtype="float32",
+        weight_dtype="float32",
+        run_name="qwen4_round_trip_test",
+    )
+    self.assertEqual(config.mtp_num_layers, 0)
+    hf_config = {
+        **hf_model_configs.qwen3_8_flash_next_mini_dict,
+        "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "model_type": "qwen4_moe",
+        "text_config": {
+            **hf_model_configs.qwen3_8_flash_next_mini_dict["text_config"],
+            "model_type": "qwen4_moe_text",
+            "mtp_num_hidden_layers": 0,
+            "num_mtp_layers": 0,
+        },
+    }
+    mapping, to_mt_hooks, hf_shapes = _conversion_tables(_QWEN4, hf_config, config)
+    _, to_hf_hooks, _ = _conversion_tables(_QWEN4, hf_config, config, saving_to_hf=True)
+    with (
+        mock.patch.object(nnx.initializers, "lecun_normal", _fast_empty_init),
+        mock.patch.object(nnx.initializers, "normal", _fast_empty_init),
+        mock.patch.object(jax.random, "uniform", lambda _key, shape, dtype=jnp.float32, **_kw: jnp.empty(shape, dtype)),
+        mock.patch.object(nnx.Rngs, "__call__", lambda self: None),
+        mock.patch.object(nnx.Rngs, "__getattr__", lambda self, _name: (lambda: None)),
+    ):
+      mesh = create_mesh(devices=jax.devices()[:1])
+      with jax.set_mesh(mesh):
+        model = nnx.eval_shape(lambda: m3_models.create_model(config, mesh=mesh))
+    mt_shapes = {}
+    for path, variable in nnx.to_flat_state(nnx.state(model)):
+      if isinstance(variable, nnx.RngState):
+        continue
+      collection = variablelib.variable_name_from_type(type(variable), allow_register=True)
+      key = "-".join([collection, *conversion_utils.param_key_parts_from_path(path)])
+      mt_shapes[key] = tuple(variable.get_value().shape)
+
+    self.assertEqual(sorted(set(mt_shapes) - set(mapping)), [])
+    self.assertEqual(sorted(set(mapping) - set(mt_shapes)), [])
+    self.assertFalse(any("mtp" in k for k in mapping))
+
+    rng = np.random.default_rng(1)
+    hf_keys = sorted({k for v in mapping.values() for k in _hf_targets(v)})
+    hf_tensors = {k: rng.standard_normal(hf_shapes[k]).astype(np.float32) for k in hf_keys}
+
+    exported = {}
+    for mt_key, hf_value in mapping.items():
+      mt_weight = _to_maxtext(hf_value, hf_tensors, to_mt_hooks.get(mt_key), mt_shapes[mt_key])
+      self.assertEqual(mt_weight.shape, mt_shapes[mt_key], mt_key)
+      exported.update(
+          conversion_utils.process_maxtext_param(mt_key, jnp.asarray(mt_weight), mapping, to_hf_hooks, hf_shapes, config)
+      )
+
+    self.assertEqual(sorted(exported), hf_keys)
+    for hf_key in hf_keys:
+      np.testing.assert_array_equal(exported[hf_key], hf_tensors[hf_key], err_msg=hf_key)
 
 
 if __name__ == "__main__":

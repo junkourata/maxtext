@@ -1024,7 +1024,7 @@ class Glm5MoeTokamaxExecutionTest(absltest.TestCase):
     @nnx.jit
     def _model_step(m, t, p, s, c):
       def _l(mod):
-        logits = mod(t, p, s)
+        logits = mod(t, p, s).logits
         return jnp.mean(logits * c), logits
 
       (loss_v, logits_v), gmod_v = nnx.value_and_grad(_l, has_aux=True)(m)

@@ -363,13 +363,14 @@ class GraniteMoeConformanceTest(absltest.TestCase):
     tokens = jax.random.randint(jax.random.PRNGKey(7), (2, 12), 0, cfg_scan.vocab_size)
     # Jitted forwards: eager dispatch of the unrolled layers is much slower than one compile per variant.
     fwd = nnx.jit(lambda m, t: m(t))
-    fwd_aux = nnx.jit(lambda m, t: m(t, return_aux=True))
-    fwd_train = nnx.jit(lambda m, t, r: m(t, deterministic=False, dropout_rng=r))
+    fwd_train = nnx.jit(lambda m, t, r: m(t, deterministic=False, dropout_rng=r).logits)
     with jax.sharding.set_mesh(mesh):
-      default_logits = fwd(model_scan, tokens)
+      out_scan = fwd(model_scan, tokens)
+      out_unroll = fwd(model_unroll, tokens)
+      default_logits = out_scan.logits
       self.assertIsInstance(default_logits, jax.Array)
-      logits_scan, aux_scan = fwd_aux(model_scan, tokens)
-      logits_unroll, aux_unroll = fwd_aux(model_unroll, tokens)
+      logits_scan, aux_scan = out_scan.logits, out_scan.aux_metrics
+      logits_unroll, aux_unroll = out_unroll.logits, out_unroll.aux_metrics
 
     np.testing.assert_allclose(np.asarray(logits_scan), np.asarray(logits_unroll), rtol=1e-5, atol=1e-5)
     np.testing.assert_allclose(
@@ -386,7 +387,7 @@ class GraniteMoeConformanceTest(absltest.TestCase):
     nnx.update(drop_scan, nnx.clone(nnx.state(model_scan)))
     nnx.update(drop_unroll, nnx.clone(nnx.state(model_scan)))
     with jax.sharding.set_mesh(mesh):
-      det_out = fwd(drop_scan, tokens)
+      det_out = fwd(drop_scan, tokens).logits
       train_scan = fwd_train(drop_scan, tokens, jax.random.PRNGKey(77))
       train_unroll = fwd_train(drop_unroll, tokens, jax.random.PRNGKey(77))
     np.testing.assert_allclose(np.asarray(det_out), np.asarray(logits_scan), rtol=1e-6, atol=1e-6)
@@ -502,12 +503,12 @@ class GraniteMoeConformanceTest(absltest.TestCase):
     pad_mask = jnp.array([[1, 1, 1, 1, 0, 0, 0, 0]], dtype=jnp.int32)
 
     # Jitted forwards/losses: eager op-by-op dispatch dominated this test's runtime.
-    fwd_aux = nnx.jit(lambda m, t, am: m(t, attention_mask=am, return_aux=True))
+    fwd_aux = nnx.jit(lambda m, t, am: m(t, attention_mask=am))
     with jax.sharding.set_mesh(mesh):
-      _, aux_a = fwd_aux(model, tokens_a, pad_mask)
-      _, aux_b = fwd_aux(model, tokens_b, pad_mask)
-      _, aux_unmasked_a = fwd_aux(model, tokens_a, None)
-      _, aux_unmasked = fwd_aux(model, tokens_b, None)
+      aux_a = fwd_aux(model, tokens_a, pad_mask).aux_metrics
+      aux_b = fwd_aux(model, tokens_b, pad_mask).aux_metrics
+      aux_unmasked_a = fwd_aux(model, tokens_a, None).aux_metrics
+      aux_unmasked = fwd_aux(model, tokens_b, None).aux_metrics
 
     self.assertEqual(set(aux_a.keys()), {"moe_lb_loss"})
     self.assertGreater(float(aux_a["moe_lb_loss"]), 0.0)
@@ -654,7 +655,7 @@ class GraniteMoeConformanceTest(absltest.TestCase):
 
       def _pure_fwd(p_dict, toks):
         mod = nnx.merge(graphdef, p_dict, rest_st)
-        return mod(toks, return_aux=True)
+        return mod(toks)
 
       closed = jax.make_jaxpr(_pure_fwd)(params_pure, tokens)
       in_taints: list[str | None] = [None] * len(closed.jaxpr.invars)
@@ -708,7 +709,7 @@ class GraniteMoeConformanceTest(absltest.TestCase):
     # `cache_position` is a traced int32 scalar, so all decode steps (same (1, 1) token shape) share one compile.
     @nnx.jit
     def _forward(mdl, toks, segment_ids):
-      return mdl(toks, segment_ids=segment_ids)
+      return mdl(toks, segment_ids=segment_ids).logits
 
     @nnx.jit
     def _forward_cached(mdl, toks, kv, cache_position, attention_mask, segment_ids):
@@ -1320,13 +1321,15 @@ class GraniteMoeGoldenParityAndPerturbTest(absltest.TestCase):
       checkpoint_mappings_granitemoe.load_hf_weights_into_model(m3_model, np_sd)
 
       with jax.sharding.set_mesh(mesh):
-        m3_masked_logits, m3_masked_aux = m3_model(tokens_jax, attention_mask=mask_jax, return_aux=True)
+        m3_masked_out = m3_model(tokens_jax, attention_mask=mask_jax)
+        m3_masked_logits, m3_masked_aux = m3_masked_out.logits, m3_masked_out.aux_metrics
         m3_ce_masked, _, _ = modeling_granitemoe.compute_granitemoe_cross_entropy_loss(
             m3_masked_logits[:, :-1, :], tokens_jax[:, 1:], mask_jax[:, 1:]
         )
 
         def _unpadded_loss(mod: modeling_granitemoe.GraniteMoeModel, aux_coef: float = cfg.router_aux_loss_coef):
-          logits_u, aux_u = mod(tokens_jax, return_aux=True)
+          out_u = mod(tokens_jax)
+          logits_u, aux_u = out_u.logits, out_u.aux_metrics
           ce_u, _, _ = modeling_granitemoe.compute_granitemoe_cross_entropy_loss(logits_u[:, :-1, :], tokens_jax[:, 1:])
           return ce_u + jnp.float32(aux_coef) * aux_u["moe_lb_loss"], logits_u
 
@@ -1384,7 +1387,7 @@ class GraniteMoeGoldenParityAndPerturbTest(absltest.TestCase):
 
     def _assert_parity(mod: modeling_granitemoe.GraniteMoeModel) -> None:
       with jax.sharding.set_mesh(mesh):
-        got_logits = mod(tokens_jax)
+        got_logits = mod(tokens_jax).logits
       err = _rel_l2_error(np.asarray(got_logits), ref_logits)
       if err > 1e-5:
         raise AssertionError(f"Parity failed as expected: rel_l2={err:.4e}")
@@ -2291,7 +2294,8 @@ class GraniteMoePyTorchParityAndPerturbTest(absltest.TestCase):
       mask_jax = jnp.asarray(attn_mask_np, dtype=jnp.int32)
 
       with jax.sharding.set_mesh(mesh):
-        m3_logits, m3_aux = m3_model(tokens_jax, attention_mask=mask_jax, return_aux=True)
+        m3_out = m3_model(tokens_jax, attention_mask=mask_jax)
+        m3_logits, m3_aux = m3_out.logits, m3_out.aux_metrics
         # Compare valid non-padding token logits:
         valid_bool = attn_mask_np.astype(bool)
         self.assertLessEqual(_rel_l2_error(np.asarray(m3_logits)[valid_bool], hf_logits[valid_bool]), 1e-5)
@@ -2330,7 +2334,8 @@ class GraniteMoePyTorchParityAndPerturbTest(absltest.TestCase):
             toks_in: jax.Array = tokens_jax,
             aux_coef: float = cfg.router_aux_loss_coef,
         ) -> jax.Array:
-          logits_full, aux_full = mod(toks_in, return_aux=True)
+          out_full = mod(toks_in)
+          logits_full, aux_full = out_full.logits, out_full.aux_metrics
           ce, _, _ = modeling_granitemoe.compute_granitemoe_cross_entropy_loss(logits_full[:, :-1, :], toks_in[:, 1:])
           return ce + jnp.float32(aux_coef) * aux_full["moe_lb_loss"]
 
@@ -2380,7 +2385,7 @@ class GraniteMoePyTorchParityAndPerturbTest(absltest.TestCase):
 
     def _assert_parity(mod: modeling_granitemoe.GraniteMoeModel) -> None:
       with jax.sharding.set_mesh(mesh):
-        got_logits = mod(tokens_jax)
+        got_logits = mod(tokens_jax).logits
       err = _rel_l2_error(np.asarray(got_logits), ref_logits)
       if err > 1e-5:
         raise AssertionError(f"Parity failed as expected: rel_l2={err:.4e}")

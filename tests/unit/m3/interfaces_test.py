@@ -21,12 +21,15 @@ from typing import Any
 from unittest import mock
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from flax import nnx
 import jax
 import jax.numpy as jnp
 from jax.sharding import NamedSharding
 from jax.sharding import PartitionSpec as P
 from maxtext.layers import quantizations as legacy_quantizations
+from maxtext.m3 import models as m3_models
+from maxtext.m3.configs.moe_config import MoEConfig
 from maxtext.m3.core.interfaces import CausalLM, CausalLMOutput
 from maxtext.m3.core.sharding import create_mesh
 from maxtext.m3.infra import offload as m3_offload
@@ -35,6 +38,7 @@ from maxtext.trainers.pre_train import train as pre_train
 from maxtext.trainers.pre_train import train_compile as pre_train_compile
 from maxtext.utils import gradient_accumulation
 from maxtext.utils import vocabulary_tiling
+from maxtext.utils.vocabulary_tiling import vocab_tiling_nnx_loss
 from tests.utils import m3_test_utils
 import numpy as np
 import optax
@@ -514,6 +518,42 @@ class InterfacesTest(absltest.TestCase):
       ):
         np.testing.assert_allclose(np.asarray(g_ga2), np.asarray(g_ga1), rtol=1e-5, atol=1e-5)
 
+      # Real untied Qwen3.8 (`lm_head`) gets exact non-zero head grads.
+      def _check_real_vocab_tiling(family: str, head_path: tuple[str, str]) -> None:
+        real_model, real_vocab = _build_tiny_m3_model(family, mesh)
+        real_model.mesh = mesh
+        real_cfg = m3_test_utils.tiny_config("qwen3-0.6b", vocab_size=real_vocab, num_vocab_tiling=2)
+        r_inputs = jax.random.randint(jax.random.key(3), (1, 8), 1, real_vocab, dtype=jnp.int32)
+        r_targets = jnp.roll(r_inputs, shift=-1, axis=-1)
+        r_data = {"targets": r_targets, "targets_segmentation": seg}
+        r_gd, r_params, r_rest = nnx.split(real_model, nnx.Param, ...)
+
+        def _untiled_ce(p):
+          m = nnx.merge(r_gd, p, r_rest)
+          logits = m(r_inputs, positions, seg, return_logits=True).logits
+          assert logits is not None
+          ce = optax.softmax_cross_entropy_with_integer_labels(logits.astype(jnp.float32), r_targets)
+          return jnp.sum(ce * (seg != 0).astype(jnp.float32))
+
+        def _tiled_ce(p):
+          m = nnx.merge(r_gd, p, r_rest)
+          hidden = m(r_inputs, positions, seg, return_logits=False).hidden_states
+          total_loss, _ = vocab_tiling_nnx_loss(m, hidden, r_data, real_cfg, is_train=True)
+          return total_loss
+
+        val_u, grad_u = jax.jit(jax.value_and_grad(_untiled_ce))(r_params)
+        val_t, grad_t = jax.jit(jax.value_and_grad(_tiled_ce))(r_params)
+        np.testing.assert_allclose(float(val_t), float(val_u), rtol=1e-4, atol=1e-4)
+        gu_dict = nnx.to_pure_dict(grad_u)
+        gt_dict = nnx.to_pure_dict(grad_t)
+        head_u = gu_dict[head_path[0]][head_path[1]]
+        head_t = gt_dict[head_path[0]][head_path[1]]
+        self.assertGreater(float(jnp.max(jnp.abs(head_t))), 0.0, f"Zero vocab-tiling grad on {family}.{head_path}")
+        np.testing.assert_allclose(np.asarray(head_t), np.asarray(head_u), rtol=1e-4, atol=1e-4)
+
+      for family, head_path in (("qwen3_8_flash_next", ("lm_head", "kernel")),):
+        _check_real_vocab_tiling(family, head_path)
+
   def test_train_loss_fn_causal_lm_extras_and_fail_fast_guards(self):
     """Verifies multimodal `extras` forwarding and fail-fast `NotImplementedError` on unsupported kwargs."""
     seen_extras: list[Mapping[str, jax.Array] | None] = []
@@ -764,6 +804,163 @@ class InterfacesTest(absltest.TestCase):
       fallback_loss = m3_loop.loss_fn(aux_loop_model, seg_fallback_batch)
       np.testing.assert_allclose(float(fallback_loss), float(total_loop_loss), rtol=1e-5, atol=1e-5)
       self.assertIs(seen_loop_args[0][0], seg)
+
+
+_FAMILY_TO_PRESET: dict[str, tuple[str, dict[str, Any]]] = {
+    "qwen3_8_flash_next": ("qwen3.8-flash-next", {}),
+}
+
+
+def _build_tiny_m3_model(family: str, mesh: jax.sharding.Mesh) -> tuple[CausalLM, int]:
+  """Instantiates a tiny float32 model for a registered `m3` causal LM family."""
+  if family not in _FAMILY_TO_PRESET:
+    raise ValueError(f"Unknown m3 family: {family!r}")
+  preset, extra = _FAMILY_TO_PRESET[family]
+  cfg = m3_test_utils.tiny_model_config(preset, compute_dtype="float32", param_dtype="float32", **extra)
+  moe = MoEConfig(kernel="ragged_dot") if cfg.uses_moe_executor() else None
+  return m3_models.create_model(cfg, mesh, moe=moe, rngs=nnx.Rngs(0)), int(cfg.vocab_size)
+
+
+class RealModelsCausalLMContractTest(parameterized.TestCase):
+  """Verifies every registered `m3` causal LM family conforms to `CausalLM`."""
+
+  @parameterized.parameters(
+      ("qwen3_8_flash_next", True, True, True),
+  )
+  def test_family_conforms_to_causal_lm_contract(
+      self,
+      family: str,
+      has_aux_loss: bool,
+      has_mtp: bool,
+      has_frozen_params: bool,
+  ):
+    mesh = create_mesh(devices=jax.devices()[:1])
+    model, vocab_size = _build_tiny_m3_model(family, mesh)
+    self.assertIsInstance(model, CausalLM)
+
+    batch_size, seq_len = 2, 8
+    inputs = jax.random.randint(jax.random.key(0), (batch_size, seq_len), 1, vocab_size, dtype=jnp.int32)
+    targets = jnp.roll(inputs, shift=-1, axis=-1)
+    positions = jnp.broadcast_to(jnp.arange(seq_len, dtype=jnp.int32), (batch_size, seq_len))
+    segment_ids = jnp.ones((batch_size, seq_len), dtype=jnp.int32)
+    weights = jnp.ones((batch_size, seq_len), dtype=jnp.float32)
+
+    @nnx.jit
+    def _run_full(m: CausalLM) -> CausalLMOutput:
+      return m(inputs, positions, segment_ids, targets=targets, weights=weights, return_logits=True, deterministic=True)
+
+    @nnx.jit
+    def _run_hidden(m: CausalLM) -> tuple[CausalLMOutput, jax.Array, jax.Array, jax.Array]:
+      out = m(inputs, positions, segment_ids, targets=targets, weights=weights, return_logits=False, deterministic=True)
+      assert out.hidden_states is not None
+      head_3d = m.apply_output_head(out.hidden_states)
+      flat_h = out.hidden_states.reshape(-1, out.hidden_states.shape[-1])
+      head_2d = m.apply_output_head(flat_h).reshape(batch_size, seq_len, vocab_size)
+      legacy_head = m.logits_from_hidden_states_for_vocab_tiling(out.hidden_states, deterministic=True)
+      return out, head_3d, head_2d, legacy_head
+
+    with jax.set_mesh(mesh):
+      out_full = _run_full(model)
+      out_hidden, head_3d, head_2d, legacy_head = _run_hidden(model)
+
+    self.assertIsInstance(out_full, CausalLMOutput)
+    self.assertIsInstance(out_hidden, CausalLMOutput)
+    self.assertIsNotNone(out_full.logits)
+    self.assertIsNone(out_hidden.logits)
+    self.assertIsNotNone(out_hidden.hidden_states)
+    self.assertEqual(out_full.logits.shape, (batch_size, seq_len, vocab_size))
+    self.assertTrue(bool(jnp.all(jnp.isfinite(out_full.logits))))
+    np.testing.assert_allclose(np.asarray(head_3d), np.asarray(out_full.logits), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(head_2d), np.asarray(out_full.logits), rtol=1e-5, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(legacy_head), np.asarray(out_full.logits), rtol=1e-5, atol=1e-5)
+
+    if has_aux_loss:
+      self.assertIsNotNone(out_full.aux_loss)
+      self.assertTrue(bool(jnp.isfinite(out_full.aux_loss)))
+      self.assertIn("moe_lb_loss", out_full.aux_metrics)
+    if has_mtp:
+      self.assertIn("mtp_loss", out_full.aux_metrics)
+      self.assertTrue(bool(jnp.isfinite(out_full.aux_metrics["mtp_loss"])))
+
+    params = nnx.state(model, nnx.Param)
+    mask = model.trainable_mask(params)
+    self.assertEqual(jax.tree.structure(mask), jax.tree.structure(params))
+    mask_leaves = jax.tree.leaves(mask)
+    self.assertTrue(all(isinstance(v, bool) for v in mask_leaves))
+    if has_frozen_params:
+      self.assertFalse(all(mask_leaves))
+      self.assertTrue(any(mask_leaves))
+    else:
+      self.assertTrue(all(mask_leaves))
+
+  def test_qwen3_8_trainable_mask_freezes_only_decoder_and_mtp_indexers(self):
+    """Verifies `Qwen3_8FlashNextModel.trainable_mask` freezes decoder & MTP `*.self_attn.indexer.*` only."""
+    mesh = create_mesh(devices=jax.devices()[:1])
+    model, _ = _build_tiny_m3_model("qwen3_8_flash_next", mesh)
+    params = nnx.state(model, nnx.Param)
+    mask = model.trainable_mask(params)
+    self.assertEqual(jax.tree.structure(mask), jax.tree.structure(params))
+
+    dec_indexer_flags, mtp_indexer_flags, other_attn_flags, other_flags = [], [], [], []
+    for path, is_trainable in jax.tree_util.tree_leaves_with_path(mask):
+      key = jax.tree_util.keystr(path, simple=True, separator=".")
+      if ".self_attn.indexer." in f".{key}":
+        if key.startswith("decoder."):
+          dec_indexer_flags.append(is_trainable)
+        elif key.startswith("mtp.layers_0.self_attn.indexer."):
+          mtp_indexer_flags.append(is_trainable)
+        else:
+          self.fail(f"Unexpected indexer parameter path outside decoder/mtp.layers_0: {key}")
+      elif ".self_attn." in f".{key}":
+        other_attn_flags.append(is_trainable)
+      else:
+        other_flags.append(is_trainable)
+
+    self.assertNotEmpty(dec_indexer_flags)
+    self.assertNotEmpty(mtp_indexer_flags)
+    self.assertNotEmpty(other_attn_flags)
+    self.assertNotEmpty(other_flags)
+    self.assertFalse(any(dec_indexer_flags))
+    self.assertFalse(any(mtp_indexer_flags))
+    self.assertTrue(all(other_attn_flags))
+    self.assertTrue(all(other_flags))
+
+  def test_qwen3_8_router_loss_invariant_to_target_weights_and_rejects_legacy_kwargs(self):
+    """Verifies Qwen3.8 `__call__` keeps `moe_lb_loss` invariant to `weights` and fails fast on removed kwargs."""
+    mesh = create_mesh(devices=jax.devices()[:1])
+    model, vocab_size = _build_tiny_m3_model("qwen3_8_flash_next", mesh)
+    inputs = jax.random.randint(jax.random.key(7), (2, 8), 1, vocab_size, dtype=jnp.int32)
+    targets = jnp.roll(inputs, shift=-1, axis=-1)
+    positions = jnp.broadcast_to(jnp.arange(8, dtype=jnp.int32), (2, 8))
+    segment_ids = jnp.ones((2, 8), dtype=jnp.int32)
+    full_weights = jnp.ones((2, 8), dtype=jnp.float32)
+    prompt_masked_weights = jnp.array([[0, 0, 0, 0, 1, 1, 1, 1], [0, 0, 0, 0, 0, 0, 0, 0]], dtype=jnp.float32)
+
+    @nnx.jit
+    def _run_forward(m: CausalLM, w: jax.Array) -> CausalLMOutput:
+      return m(inputs, positions, segment_ids, targets=targets, weights=w, return_logits=False)
+
+    with jax.set_mesh(mesh):
+      out_full = _run_forward(model, full_weights)
+      out_masked = _run_forward(model, prompt_masked_weights)
+    self.assertIsNone(out_full.logits)
+    self.assertIsNone(out_masked.logits)
+    self.assertGreater(float(out_full.aux_metrics["moe_lb_loss"]), 0.0)
+    self.assertNotAlmostEqual(
+        float(out_masked.aux_metrics["mtp_loss"]),
+        float(out_full.aux_metrics["mtp_loss"]),
+        places=4,
+    )
+    np.testing.assert_allclose(
+        np.asarray(out_masked.aux_metrics["moe_lb_loss"]),
+        np.asarray(out_full.aux_metrics["moe_lb_loss"]),
+        rtol=1e-6,
+        atol=1e-6,
+    )
+    with self.assertRaises(TypeError):
+      model(inputs, positions, segment_ids, return_aux=True)  # type: ignore[call-arg]
+    with self.assertRaises(TypeError):
+      model(inputs, positions, segment_ids, defer_lm_head_to_loss=True)  # type: ignore[call-arg]
 
 
 if __name__ == "__main__":

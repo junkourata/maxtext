@@ -15,8 +15,13 @@
 """Tests for zero_gen_logits_checker."""
 
 import os
+import types
 from absl.testing import absltest
 from absl.testing import parameterized
+from flax import nnx
+import jax
+import jax.numpy as jnp
+from maxtext.m3.core.interfaces import CausalLM, CausalLMOutput
 from tests.utils import zero_gen_logits_checker as checker
 import numpy as np
 import pytest
@@ -116,6 +121,93 @@ class ZeroGenLogitsCheckerTest(parameterized.TestCase):
     for bad_args in (["--mode=invalid", f"--golden_tensor_path={npz_path}"], ["--mode=tinymmlu"]):
       with self.assertRaises(SystemExit):
         checker.main(bad_args, model=fake_model)
+
+  def test_causal_lm_dispatch_and_none_logits_rejection(self):
+    npz_path = os.path.join(self.create_tempdir().full_path, "causal_golden.npz")
+    tokens, logits = np.array([[1, 2, 3, 4]], dtype=np.int64), np.ones((1, 4, 10), dtype=np.float32)
+    for i in range(3):
+      logits[0, i, tokens[0, i + 1]] = 5.0
+    routing = np.array([[[[0, 1], [1, 2], [2, 3], [3, 4]]]], dtype=np.int32)
+    blocks = np.array([[[[1, 2], [2, 3], [3, 4], [4, 5]]]], dtype=np.int32)
+    checker.save_golden_npz(npz_path, tokens, logits, routing, blocks)
+
+    class _DetailsCausalLM(CausalLM):
+      """Minimal `CausalLM` exposing `forward_with_details` like `Qwen3_8FlashNextModel`."""
+
+      def __init__(self, *, return_none_logits: bool = False):
+        self.proj = nnx.Param(jnp.zeros((1,), dtype=jnp.float32))
+        self.return_none_logits = return_none_logits
+
+      def apply_output_head(self, hidden_states: jax.Array) -> jax.Array:
+        return hidden_states
+
+      def forward_with_details(self, inputs: jax.Array, *, return_aux: bool = False):
+        del inputs
+        out_logits = None if self.return_none_logits else jnp.asarray(logits)
+        if return_aux:
+          return out_logits, [{"router_indices": routing[0], "selected_block_indices": blocks[0]}]
+        return out_logits
+
+      def __call__(
+          self,
+          inputs,
+          positions=None,
+          segment_ids=None,
+          *,
+          targets=None,
+          weights=None,
+          extras=None,
+          return_logits=True,
+          deterministic=True,
+      ) -> CausalLMOutput:
+        del inputs, positions, segment_ids, targets, weights, extras, deterministic
+        out_logits = None if (not return_logits or self.return_none_logits) else jnp.asarray(logits)
+        return CausalLMOutput(logits=out_logits, hidden_states=jnp.zeros((1, 4, 2), dtype=jnp.float32))
+
+    class _AuxObjCausalLM(CausalLM):
+      """Minimal `CausalLM` exposing `forward_with_aux` returning an object like `Glm5Model`."""
+
+      def __init__(self):
+        self.proj = nnx.Param(jnp.zeros((1,), dtype=jnp.float32))
+
+      def apply_output_head(self, hidden_states: jax.Array) -> jax.Array:
+        return hidden_states
+
+      def forward_with_aux(self, inputs: jax.Array, *, return_aux: bool = False):
+        del inputs
+        aux = {"layer_aux": [{"router_indices": routing[0], "selected_block_indices": blocks[0]}]} if return_aux else {}
+        return types.SimpleNamespace(logits=jnp.asarray(logits), aux=aux)
+
+      def __call__(
+          self,
+          inputs,
+          positions=None,
+          segment_ids=None,
+          *,
+          targets=None,
+          weights=None,
+          extras=None,
+          return_logits=True,
+          deterministic=True,
+      ) -> CausalLMOutput:
+        del inputs, positions, segment_ids, targets, weights, extras, deterministic
+        return CausalLMOutput(logits=jnp.asarray(logits) if return_logits else None)
+
+    details_model = _DetailsCausalLM()
+    self.assertTrue(checker.run_prefill_logits_check(details_model, npz_path, tokens, require_aux=True)["passed"])
+    self.assertTrue(checker.run_prefill_logits_check(details_model, npz_path, tokens, require_aux=False)["passed"])
+    self.assertTrue(checker.run_tinymmlu_check(details_model, npz_path, tokens)["passed"])
+    for mode in ("prefill_logits", "tier1b_logits", "tinymmlu"):
+      self.assertEqual(checker.main([f"--mode={mode}", f"--golden_tensor_path={npz_path}"], model=details_model), 0)
+
+    aux_obj_model = _AuxObjCausalLM()
+    self.assertTrue(checker.run_prefill_logits_check(aux_obj_model, npz_path, tokens, require_aux=True)["passed"])
+    self.assertTrue(checker.run_prefill_logits_check(aux_obj_model, npz_path, tokens, require_aux=False)["passed"])
+
+    none_model = _DetailsCausalLM(return_none_logits=True)
+    for return_aux in (False, True):
+      with self.assertRaisesRegex(ValueError, "returned None logits"):
+        checker.extract_model_prefill_outputs(none_model, tokens, return_aux=return_aux)
 
   def test_synthetic_golden_batch_and_evaluate_masked_prefill_parity(self):
     toks, segs, mask = checker.synthetic_golden_batch(

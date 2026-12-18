@@ -29,13 +29,13 @@ from unittest import mock
 from flax import nnx
 import jax
 import jax.numpy as jnp
-import jsonlines
 import numpy as np
 import pytest
 import scipy.special
 
 from maxtext.common.common_types import MODEL_MODE_TRAIN
 from maxtext.configs import pyconfig
+from maxtext.m3.core.interfaces import CausalLM, CausalLMOutput
 from maxtext.utils.globals import MAXTEXT_CONFIGS_DIR
 from tests.utils import forward_pass_logit_checker
 
@@ -499,6 +499,8 @@ class ForwardPassLogitCheckerTest(unittest.TestCase):
       self.assertEqual(mock_mt_from_pretrained.call_args.kwargs["model_mode"], MODEL_MODE_TRAIN)
       mock_apply_lora.assert_called_once()
       mock_restore_lora.assert_called_once()
+      import jsonlines  # pylint: disable=g-import-not-at-top,import-outside-toplevel
+
       with jsonlines.open(out_logits_file, "r") as reader:
         saved_batches = list(reader)
       self.assertEqual(len(saved_batches), 1)
@@ -675,6 +677,74 @@ class ForwardPassLogitCheckerTest(unittest.TestCase):
     with mock.patch.object(forward_pass_logit_checker, "main", side_effect=AssertionError("unrelated assert")):
       with self.assertRaisesRegex(AssertionError, "unrelated assert"):
         forward_pass_logit_checker.run_checker(cfg, test_args)
+
+  def test_make_eval_step_nnx_causal_lm_dispatch(self) -> None:
+    """Verifies make_eval_step_nnx and main unwrap CausalLMOutput.logits and forward extras."""
+
+    class _TinyCausalLM(CausalLM):
+      """Minimal CausalLM rejecting legacy decoder_input_tokens/enable_dropout kwargs."""
+
+      def __init__(self, vocab_size: int = 32, d_model: int = 8, *, rngs: nnx.Rngs, return_none_logits: bool = False):
+        self.embed = nnx.Embed(vocab_size, d_model, rngs=rngs)
+        self.head = nnx.Linear(d_model, vocab_size, use_bias=False, rngs=rngs)
+        self.return_none_logits = return_none_logits
+
+      def apply_output_head(self, hidden_states: jax.Array) -> jax.Array:
+        return self.head(hidden_states)
+
+      def __call__(
+          self,
+          inputs: jax.Array,
+          positions: jax.Array | None = None,
+          segment_ids: jax.Array | None = None,
+          *,
+          targets: jax.Array | None = None,
+          weights: jax.Array | None = None,
+          extras=None,
+          return_logits: bool = True,
+          deterministic: bool = True,
+      ) -> CausalLMOutput:
+        del positions, segment_ids, targets, weights, deterministic
+        h = self.embed(inputs)
+        if extras is not None and "images" in extras:
+          h = h + jnp.mean(extras["images"], axis=(1, 2, 3), keepdims=False)[:, None, None]
+        logits = None if (not return_logits or self.return_none_logits) else self.apply_output_head(h)
+        return CausalLMOutput(logits=logits, hidden_states=h)
+
+    causal_model = _TinyCausalLM(vocab_size=32, d_model=8, rngs=nnx.Rngs(5))
+    single_dev = np.array(jax.devices()[:1]).reshape((1,))
+    mesh = jax.sharding.Mesh(single_dev, ("data",))
+    ids = jnp.array([[1, 2, 3, 4]], dtype=jnp.int32)
+    pos = jnp.arange(4, dtype=jnp.int32)[None, :]
+    seg = jnp.ones((1, 4), dtype=jnp.int32)
+    eager_logits = np.asarray(causal_model(ids, pos, seg).logits, dtype=np.float32)
+
+    eval_step, nnx_state = forward_pass_logit_checker.make_eval_step_nnx(causal_model, mesh)
+    np.testing.assert_allclose(np.asarray(eval_step(nnx_state, ids, pos, seg)), eager_logits, atol=1e-6, rtol=1e-6)
+
+    fake_images = jnp.ones((1, 2, 2, 3), dtype=jnp.float32) * 0.5
+    eager_img_logits = np.asarray(causal_model(ids, pos, seg, extras={"images": fake_images}).logits, dtype=np.float32)
+    np.testing.assert_allclose(
+        np.asarray(eval_step(nnx_state, ids, pos, seg, fake_images)), eager_img_logits, atol=1e-6, rtol=1e-6
+    )
+
+    pkl_path = self.tmp_dir / "causal_lm_golden.pkl"
+    with open(pkl_path, "wb") as fp:
+      pickle.dump([{"prompt": "causal_lm", "tokens": [1, 2, 3, 4], "logits": eager_logits[0]}], fp)
+    cfg = _make_cfg(max_target_length=4, vocab_size=32)
+    with (
+        mock.patch.object(forward_pass_logit_checker.maxtext_utils, "create_device_mesh", return_value=single_dev),
+        mock.patch.object(forward_pass_logit_checker.AutoTokenizer, "from_pretrained", return_value=None),
+    ):
+      res = forward_pass_logit_checker.main(
+          cfg, _make_args(golden_logits_path=str(pkl_path), atol=1e-5, rtol=1e-5), preloaded_model=causal_model
+      )
+      self.assertTrue(res["passed"])
+
+    none_model = _TinyCausalLM(vocab_size=32, d_model=8, rngs=nnx.Rngs(5), return_none_logits=True)
+    none_eval_step, none_state = forward_pass_logit_checker.make_eval_step_nnx(none_model, mesh)
+    with self.assertRaisesRegex(ValueError, "returned None logits"):
+      none_eval_step(none_state, ids, pos, seg)
 
 
 if __name__ == "__main__":

@@ -128,10 +128,9 @@ class Qwen3VLComparisonTest(absltest.TestCase):
       @nnx.jit
       def _forward(m, dec_tokens, enc_images, enc_grid_thw):
         return m(
-            decoder_input_tokens=dec_tokens,
-            encoder_images=enc_images,
-            encoder_video_grid_thw=enc_grid_thw,
-        )
+            dec_tokens,
+            extras={"images": enc_images, "video_grid_thw": enc_grid_thw},
+        ).logits
 
       logits = _forward(model, tokens, images, grid_thw)
       self.assertEqual(logits.shape, (1, tokens.shape[1], cfg.vocab_size))

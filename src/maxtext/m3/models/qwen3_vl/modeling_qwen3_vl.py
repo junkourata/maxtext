@@ -23,6 +23,7 @@ Self-contained NNX implementation for multimodal forward passes:
 - Parameter hierarchy matches legacy checkpoints (Qwen3VLVisionEncoder_0, Qwen3VLVisionProjector_0).
 """
 
+from collections.abc import Mapping
 from typing import Any, ClassVar, Optional, Sequence, Union
 from flax import nnx
 import jax
@@ -32,6 +33,7 @@ import numpy as np
 from jax.sharding import Mesh
 
 from maxtext.common.common_types import Config, MultimodalInput
+from maxtext.m3.core.interfaces import CausalLM, CausalLMOutput
 from maxtext.m3.core.sharding import (
     DefaultSharding,
     Sharding,
@@ -44,7 +46,6 @@ from maxtext.m3.models.qwen3.modeling_qwen3 import (
     norm_kwargs,
 )
 from maxtext.m3.models.qwen3_vl.qwen3_vl_config import Qwen3VLConfig
-
 
 # ---------------------------------------------------------------------------
 # Core Pure Linear Layer
@@ -947,7 +948,8 @@ class Qwen3VLDecoder(Qwen3Decoder):
       deepstack_visual_embeds: Optional[Sequence[jax.Array]] = None,
       multimodal_input: Optional[MultimodalInput] = None,
       deterministic: bool = False,
-  ) -> tuple[jax.Array, jax.Array]:
+      return_logits: bool = True,
+  ) -> tuple[jax.Array | None, jax.Array]:
     y = shared_embedding(decoder_input_tokens)
     visual_mask = None
     if multimodal_input is not None and multimodal_input.image_embeddings is not None:
@@ -988,7 +990,7 @@ class Qwen3VLDecoder(Qwen3Decoder):
         if visual_mask is not None and feat is not None:
           y = deepstack_process(y, visual_mask, feat)
 
-    logits = self.apply_output_head(shared_embedding, y, deterministic=deterministic)
+    logits = self.apply_output_head(shared_embedding, y, deterministic=deterministic) if return_logits else None
     return logits, y
 
 
@@ -1031,7 +1033,7 @@ def check_construction_mesh() -> None:
       raise ValueError("m3 Qwen3-VL does not implement shard_mode='explicit' yet. Use shard_mode='auto'.")
 
 
-class Qwen3VLModel(nnx.Module):
+class Qwen3VLModel(CausalLM):
   """Top-level self-contained Qwen3-VL multimodal model in m3 format."""
 
   # DeepStack injects visual features between individual decoder layers, so `infra.scan` must not stack them.
@@ -1059,6 +1061,7 @@ class Qwen3VLModel(nnx.Module):
     self.vl_config = cfg
     self.mesh = mesh
     self.sharding = sharding or DefaultSharding()
+    self.freeze_vision_encoder_params = bool(freeze_vision_encoder_params)
 
     # 1. Vision Tower matching checkpoint parameter hierarchy.
     self.vision_encoder = (
@@ -1082,27 +1085,41 @@ class Qwen3VLModel(nnx.Module):
         sharding=self.sharding,
     )
 
-  def logits_from_hidden_states_for_vocab_tiling(
-      self, hidden_states: jax.Array, deterministic: bool, model_mode: Optional[str] = None, **kwargs
-  ) -> jax.Array:
+  def apply_output_head(self, hidden_states: jax.Array) -> jax.Array:
+    """Projects pre-head hidden states to vocabulary logits."""
     return self.decoder.apply_output_head(
         shared_embedding=self.token_embedder,
         y=hidden_states,
-        deterministic=deterministic,
+        deterministic=True,
     )
+
+  def trainable_mask(self, params: Any) -> Any:
+    """Marks `vision_encoder.Qwen3VLVisionEncoder_0` leaves as frozen when `freeze_vision_encoder_params` is set."""
+    if not self.freeze_vision_encoder_params:
+      return super().trainable_mask(params)
+
+    def _is_trainable(path: tuple[Any, ...], _: Any) -> bool:
+      path_str = jax.tree_util.keystr(path, simple=True, separator=".")
+      return not path_str.startswith("vision_encoder.Qwen3VLVisionEncoder_0.")
+
+    return jax.tree_util.tree_map_with_path(_is_trainable, params)
 
   def __call__(
       self,
-      decoder_input_tokens: jax.Array,
-      decoder_positions: Optional[jax.Array] = None,
-      decoder_segment_ids: Optional[jax.Array] = None,
-      encoder_images: Optional[jax.Array] = None,
-      encoder_image_masks: Optional[jax.Array] = None,
-      encoder_video_grid_thw: Optional[jax.Array] = None,
-      enable_dropout: bool = False,
-      **kwargs,
-  ) -> jax.Array:
-    deterministic = kwargs.get("deterministic", not enable_dropout)
+      inputs: jax.Array,
+      positions: Optional[jax.Array] = None,
+      segment_ids: Optional[jax.Array] = None,
+      *,
+      targets: Optional[jax.Array] = None,
+      weights: Optional[jax.Array] = None,
+      extras: Optional[Mapping[str, jax.Array]] = None,
+      return_logits: bool = True,
+      deterministic: bool = True,
+  ) -> CausalLMOutput:
+    del targets, weights
+    encoder_images = extras.get("images") if extras is not None else None
+    encoder_image_masks = extras.get("image_masks") if extras is not None else None
+    encoder_video_grid_thw = extras.get("video_grid_thw") if extras is not None else None
 
     # Process vision inputs if provided
     image_embeddings = None
@@ -1115,10 +1132,10 @@ class Qwen3VLModel(nnx.Module):
           video_grid_thw=encoder_video_grid_thw,
       )
 
-    if decoder_positions is None:
-      decoder_positions = jnp.broadcast_to(
-          jnp.arange(decoder_input_tokens.shape[1], dtype=jnp.int32)[None, :],
-          decoder_input_tokens.shape,
+    if positions is None:
+      positions = jnp.broadcast_to(
+          jnp.arange(inputs.shape[1], dtype=jnp.int32)[None, :],
+          inputs.shape,
       )
 
     # Keep encoded modality features together at the decoder fusion boundary.
@@ -1137,16 +1154,17 @@ class Qwen3VLModel(nnx.Module):
       )
 
     # Decoder forward pass
-    logits, _ = self.decoder(
+    logits, hidden_states = self.decoder(
         shared_embedding=self.token_embedder,
-        decoder_input_tokens=decoder_input_tokens,
-        decoder_positions=decoder_positions,
-        decoder_segment_ids=decoder_segment_ids,
+        decoder_input_tokens=inputs,
+        decoder_positions=positions,
+        decoder_segment_ids=segment_ids,
         deterministic=deterministic,
         deepstack_visual_embeds=deepstack_feats,
         multimodal_input=multimodal_input,
+        return_logits=return_logits,
     )
-    return logits
+    return CausalLMOutput(logits=logits, hidden_states=hidden_states)
 
 
 def create_qwen3_vl_model(
